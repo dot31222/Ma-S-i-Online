@@ -1,0 +1,17 @@
+{
+  "id": "/",
+  "name": "Ma Sói Online — Huyết Nguyệt",
+  "short_name": "Ma Sói",
+  "description": "Chơi Ma Sói online cùng bạn bè.",
+  "lang": "vi-VN",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#0f141c",
+  "theme_color": "#0f141c",
+  "icons": [
+    { "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
+    { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
+  ]
+}
