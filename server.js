@@ -299,11 +299,127 @@ function sanitizeAvatar(raw) {
 const store = ensureStore();
 let saveTimer = null;
 
+// === v59: OPTIONAL SUPABASE REST PERSISTENCE (ZERO EXTRA NPM PACKAGES) ===
+const SUPABASE_URL = String(process.env.SUPABASE_URL || '').trim().replace(/\/+$/, '');
+const SUPABASE_KEY = String(process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.SUPABASE_KEY || '').trim();
+let _sbSaveTimer = null;
+let _sbSaving = false;
+let _sbDirty = false;
+
+async function loadStoreFromSupabase() {
+  if (!SUPABASE_URL || !SUPABASE_KEY) return false;
+  try {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/mso_kv?key=eq.store&select=value`, {
+      headers: {
+        apikey: SUPABASE_KEY,
+        Authorization: `Bearer ${SUPABASE_KEY}`
+      }
+    });
+    if (!res.ok) {
+      console.warn('[Supabase] load failed:', res.status, await res.text());
+      return false;
+    }
+    const rows = await res.json();
+    if (Array.isArray(rows) && rows[0] && rows[0].value && typeof rows[0].value === 'object') {
+      const val = rows[0].value;
+      if (val.users && typeof val.users === 'object') store.users = val.users;
+      if (val.sessions && typeof val.sessions === 'object') store.sessions = val.sessions;
+      if (Array.isArray(val.topupRequests)) store.topupRequests = val.topupRequests;
+      if (Array.isArray(val.giftcodes)) store.giftcodes = val.giftcodes;
+      console.log(`[Supabase] Loaded ${Object.keys(store.users).length} users from DB!`);
+      return true;
+    }
+    console.log('[Supabase] Connected (empty DB, ready to seed on first save).');
+    return true;
+  } catch (e) {
+    console.warn('[Supabase] load error:', e && e.message ? e.message : e);
+    return false;
+  }
+}
+
+async function flushStoreToSupabase() {
+  if (!SUPABASE_URL || !SUPABASE_KEY) return;
+  if (_sbSaving) { _sbDirty = true; return; }
+  _sbSaving = true;
+  try {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/mso_kv?on_conflict=key`, {
+      method: 'POST',
+      headers: {
+        apikey: SUPABASE_KEY,
+        Authorization: `Bearer ${SUPABASE_KEY}`,
+        'Content-Type': 'application/json',
+        Prefer: 'resolution=merge-duplicates,return=minimal'
+      },
+      body: JSON.stringify([{ key: 'store', value: store, updated_at: new Date().toISOString() }])
+    });
+    if (!res.ok) console.warn('[Supabase] save failed:', res.status);
+  } catch (e) {
+    console.warn('[Supabase] save error:', e && e.message ? e.message : e);
+  } finally {
+    _sbSaving = false;
+    if (_sbDirty) { _sbDirty = false; scheduleSupabaseSave(); }
+  }
+}
+
+function scheduleSupabaseSave() {
+  if (!SUPABASE_URL || !SUPABASE_KEY) return;
+  if (_sbSaveTimer) clearTimeout(_sbSaveTimer);
+  _sbSaveTimer = setTimeout(() => { flushStoreToSupabase(); }, 800);
+}
+
+// === v61: SERVER-SIDE GIFTCODE SYSTEM ===
+const DEFAULT_GIFTCODES_V61 = [
+  { code: 'MASOINEW', candy: 500, gems: 50, maxUses: 0, usedCount: 0, desc: 'Quà Tân Thủ chào mừng bạn mới' },
+  { code: 'HUYETNGUYET', candy: 300, gems: 100, maxUses: 0, usedCount: 0, desc: 'Code ra mắt giao diện Huyết Nguyệt' },
+  { code: 'UPDATEV61', candy: 200, gems: 80, maxUses: 0, usedCount: 0, desc: 'Code mừng bản cập nhật v61' },
+  { code: 'CHAOANH', candy: 1000, gems: 200, maxUses: 50, usedCount: 0, desc: 'Code đặc biệt (giới hạn 50 lượt)' }
+];
+
+function ensureGiftcodes() {
+  if (!Array.isArray(store.giftcodes)) store.giftcodes = [];
+  for (const def of DEFAULT_GIFTCODES_V61) {
+    if (!store.giftcodes.some((g) => String(g.code || '').toUpperCase() === def.code)) {
+      store.giftcodes.push(Object.assign({}, def));
+    }
+  }
+  return store.giftcodes;
+}
+
+// === v59: IN-GAME INBOX / NOTIFICATIONS ===
+function ensureInbox(user) {
+  if (!user) return [];
+  if (!Array.isArray(user.inbox)) user.inbox = [];
+  return user.inbox;
+}
+
+function pushInbox(user, { title, body, type = 'info' } = {}) {
+  if (!user) return null;
+  const list = ensureInbox(user);
+  const item = {
+    id: 'msg_' + crypto.randomBytes(5).toString('hex'),
+    title: sanitizeText(title || 'Thông báo', 80),
+    body: sanitizeText(body || '', 300),
+    type: String(type || 'info'),
+    read: false,
+    ts: Date.now()
+  };
+  list.unshift(item);
+  if (list.length > 50) list.length = 50;
+  persistStore();
+  // Live push to online sockets
+  const sids = userSockets.get(user.id);
+  if (sids) {
+    for (const sid of sids) io.to(sid).emit('inbox:new', item);
+  }
+  return item;
+}
+
 function persistStoreNow() {
   if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
   const tmp = STORE_PATH + '.tmp';
   fs.writeFileSync(tmp, JSON.stringify(store, null, 2));
   fs.renameSync(tmp, STORE_PATH);
+  scheduleSupabaseSave();
 }
 
 function persistStore() {
@@ -357,6 +473,30 @@ function generateTag(username) {
   return `${username}#${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 }
 
+function generateUniqueNumericId() {
+  const existing = new Set(Object.values(store.users).map((u) => String(u.numericId || '')));
+  for (let i = 0; i < 80; i++) {
+    const candidate = String(crypto.randomInt(100000000, 1000000000));
+    if (!existing.has(candidate)) return candidate;
+  }
+  return String(100000000 + (Date.now() % 900000000));
+}
+
+function ensureNumericId(user) {
+  if (!user) return '';
+  if (!/^\d{9}$/.test(String(user.numericId || ''))) {
+    user.numericId = generateUniqueNumericId();
+    try { persistStore(); } catch {}
+  }
+  return String(user.numericId);
+}
+
+function getUserByNumericId(val) {
+  const needle = String(val || '').trim().replace(/^ID:?\s*/i, '');
+  if (!/^\d{9}$/.test(needle)) return null;
+  return Object.values(store.users).find((u) => String(u.numericId || '') === needle) || null;
+}
+
 function getUserById(userId) {
   return store.users[userId] || null;
 }
@@ -400,6 +540,9 @@ function publicUserCard(user) {
   return {
     id: user.id,
     username: user.username,
+    numericId: ensureNumericId(user),
+    redeemedCodes: Array.isArray(user.redeemedCodes) ? [...user.redeemedCodes] : [],
+    matchHistory: Array.isArray(user.matchHistory) ? user.matchHistory.slice(0, 10) : [],
     handle: user.handle || ('@' + String(user.username || 'user').toLowerCase().replace(/[^a-z0-9]/g, '')),
     tag: user.tag,
     status: getPresence(user.id)
@@ -423,6 +566,10 @@ const io = new Server(server, {
 });
 
 app.use(express.static(__dirname));
+const GOOGLE_CLIENT_ID = String(process.env.GOOGLE_CLIENT_ID || '').trim();
+app.get('/api/auth/config', (_req, res) => {
+  res.json({ googleClientId: GOOGLE_CLIENT_ID || '' });
+});
 app.get('/api/health', (_req, res) => res.json({ ok: true, rooms: rooms.size, players: userSockets.size }));
 app.get('/', (_req, res) => res.sendFile(path.join(__dirname, 'index.html')));
 
@@ -482,6 +629,7 @@ function roomSnapshot(room) {
       id: p.id,
       username: p.username,
       tag: p.tag,
+    numericId: p.numericId || '',
       avatar: sanitizeAvatar(getUserById(p.id)?.avatar),
       connected: userSockets.has(p.id) && userSockets.get(p.id).size > 0
     }))
@@ -936,6 +1084,10 @@ function resolveVoting(room) {
   if (!target) return false;
   target.alive = false;
   addSystemChat(room, `Dân làng đã treo cổ #${target.seat} ${target.username} (${ROLE_META[target.role].name}).`);
+  // v62: 20s Last Words (Di ngôn) broadcast
+  g.lastWords = { userId: target.id, username: target.username, seat: target.seat, until: Date.now() + 20000 };
+  addSystemChat(room, `🗣️ #${target.seat} ${target.username} có 20 giây Di ngôn cuối cùng trước khi im lặng!`);
+  io.to(`room:${room.code}`).emit('game:last_words', { userId: target.id, username: target.username, seat: target.seat, seconds: 20 });
 
   if (target.role === 'fool') {
     g.winner = 'fool';
@@ -1045,6 +1197,20 @@ function applyGameRewards(room) {
     user.stats ||= { games: 0, wins: 0, losses: 0, xp: 0 };
     user.economy ||= { candy: 0, gems: 0, owned: ['male_base', 'female_base'], lastClaim: '' };
     user.stats.games += 1;
+    if (!Array.isArray(user.matchHistory)) user.matchHistory = [];
+    const _mhRoleName = (ROLE_META[player.role] && ROLE_META[player.role].name) || player.role;
+    const _mhWin = g.winner === 'draw' ? 'draw'
+      : ((g.winner === 'village' && ROLE_META[player.role]?.team === 'village') ||
+         (g.winner === 'wolf' && ROLE_META[player.role]?.team === 'wolf') ||
+         (g.winner === 'fool' && player.role === 'fool') ||
+         (g.winner === 'serial_killer' && player.role === 'serial_killer')) ? 'win' : 'loss';
+    user.matchHistory.unshift({
+      role: _mhRoleName,
+      result: _mhWin,
+      players: g.players.length,
+      ts: Date.now()
+    });
+    if (user.matchHistory.length > 10) user.matchHistory.length = 10;
     const team = ROLE_META[player.role]?.team;
     const won = g.winner === 'draw' ? false :
       (g.winner === 'village' && team === 'village') ||
@@ -1140,6 +1306,7 @@ io.on('connection', (socket) => {
       handle,
       username: displayName,
       nickname: displayName,
+      numericId: generateUniqueNumericId(),
       tag: generateTag(displayName),
       salt,
       passwordHash: hash,
@@ -1203,6 +1370,90 @@ io.on('connection', (socket) => {
     }
     const token = createSession(user.id);
     bindUser(user, token);
+  });
+
+  socket.on('auth:google', async ({ credential } = {}) => {
+    try {
+      if (!GOOGLE_CLIENT_ID) {
+        return socket.emit('auth:error', 'Admin chưa cấu hình GOOGLE_CLIENT_ID trên Render. Tạm thời dùng tài khoản @tên + mật khẩu nhé!');
+      }
+      const tokenStr = String(credential || '').trim();
+      if (!tokenStr || tokenStr.length < 20) {
+        return socket.emit('auth:error', 'Thiếu mã xác thực Google. Vui lòng thử lại.');
+      }
+      const resp = await fetch('https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(tokenStr));
+      if (!resp.ok) {
+        return socket.emit('auth:error', 'Xác thực Google thất bại hoặc token đã hết hạn. Vui lòng bấm đăng nhập lại.');
+      }
+      const payload = await resp.json();
+      if (!payload || payload.aud !== GOOGLE_CLIENT_ID) {
+        return socket.emit('auth:error', 'GOOGLE_CLIENT_ID không khớp với token đăng nhập.');
+      }
+      const emailVerified = payload.email_verified === true || payload.email_verified === 'true';
+      if (!emailVerified || !payload.email || !payload.sub) {
+        return socket.emit('auth:error', 'Tài khoản Google chưa xác minh email.');
+      }
+      const emailLower = String(payload.email).trim().toLowerCase();
+      const sub = String(payload.sub).trim();
+
+      // Match existing account by googleSub or email (preserves Admin & existing progress)
+      let user = Object.values(store.users).find((u) =>
+        (u.googleSub && u.googleSub === sub) ||
+        String(u.email || '').toLowerCase() === emailLower ||
+        String(u.loginId || '').toLowerCase() === emailLower
+      );
+
+      if (user) {
+        if (user.banned) {
+          return socket.emit('auth:error', 'Tài khoản này đã bị khóa bởi Admin.');
+        }
+        user.googleSub = sub;
+        user.email = emailLower;
+        if (payload.picture && !user.picture) user.picture = String(payload.picture);
+        persistStore();
+      } else {
+        // Generate clean unique @handle (alphanumeric only) & display nickname
+        let baseHandle = emailLower.split('@')[0].replace(/[^a-z0-9]/g, '').slice(0, 16) || 'player';
+        if (baseHandle.length < 3) baseHandle = baseHandle + '123';
+        let cleanHandle = baseHandle;
+        let tries = 0;
+        while (Object.values(store.users).some((u) => String(u.handle || '').toLowerCase() === '@' + cleanHandle || String(u.username || '').toLowerCase() === cleanHandle)) {
+          tries += 1;
+          cleanHandle = baseHandle.slice(0, 14) + String(Math.floor(100 + Math.random() * 899));
+          if (tries > 20) break;
+        }
+        const displayNick = sanitizeText(payload.name || cleanHandle, 20).replace(/[^\p{L}\p{N} ]/gu, '').replace(/\s+/g, ' ').trim() || cleanHandle;
+        const id = 'u_' + crypto.randomBytes(8).toString('hex');
+        const { salt, hash } = hashPassword(crypto.randomBytes(16).toString('hex'));
+        user = {
+          id,
+          loginId: emailLower,
+          email: emailLower,
+          googleSub: sub,
+          picture: String(payload.picture || ''),
+          handle: '@' + cleanHandle,
+          username: displayNick.length >= 2 ? displayNick : cleanHandle,
+          nickname: displayNick.length >= 2 ? displayNick : cleanHandle,
+          numericId: generateUniqueNumericId(),
+          tag: generateTag(cleanHandle),
+          salt,
+          passwordHash: hash,
+          friends: [],
+          incomingRequests: [],
+          outgoingRequests: [],
+          avatar: Object.assign({}, DEFAULT_AVATAR, { mode: 'skin', skinId: 'sk_v37_31' }),
+          economy: { candy: 0, gems: 0, owned: ['sk_v37_31'], lastClaim: '' },
+          stats: { games: 0, wins: 0, losses: 0, xp: 0 }
+        };
+        store.users[id] = user;
+        persistStore();
+      }
+      const sessionToken = createSession(user.id);
+      bindUser(user, sessionToken);
+    } catch (err) {
+      console.error('auth:google error:', err && err.message ? err.message : err);
+      socket.emit('auth:error', 'Không thể kết nối xác thực Google lúc này. Vui lòng thử lại!');
+    }
   });
 
   socket.on('auth:resume', ({ token }) => {
@@ -1598,7 +1849,7 @@ io.on('connection', (socket) => {
   socket.on('friends:request', ({ query }) => {
     const user = requireAuth();
     if (!user) return;
-    const target = getUserByTag(query) || getUserByName(query);
+    const target = getUserByNumericId(query) || getUserByTag(query) || getUserByName(query);
     if (!target) return socket.emit('toast', { type: 'error', text: 'Không tìm thấy người chơi.' });
     if (target.id === user.id) return socket.emit('toast', { type: 'error', text: 'Không thể tự kết bạn với chính mình.' });
     if (user.friends.includes(target.id)) return socket.emit('toast', { type: 'info', text: 'Hai bạn đã là bạn bè.' });
@@ -1912,13 +2163,37 @@ io.on('connection', (socket) => {
       memo: sanitizeText(payload.memo, 60),
       ts: Date.now()
     };
+    if (!Array.isArray(store.topupRequests)) store.topupRequests = [];
+    const userPending = store.topupRequests.filter((x) => x.userId === user.id && x.status === 'pending').length;
+    if (userPending >= 2) {
+      return socket.emit('toast', { type: 'warn', text: 'Bạn đang có 2 đơn nạp chờ duyệt. Vui lòng đợi Admin kiểm tra xong rồi mới tạo thêm nhé!' });
+    }
+    const _ecoNow = ensureUserEconomy(user);
+    reqObj.numericId = ensureNumericId(user);
+    reqObj.handle = user.handle || ('@' + String(user.username || 'user').toLowerCase().replace(/[^a-z0-9]/g, ''));
+    reqObj.email = user.email || '';
+    reqObj.currentGems = Number(_ecoNow.gems || 0);
+    reqObj.transferCode = 'MSO-' + String(reqObj.id || randomCode(6)).toUpperCase().slice(0, 6);
+    reqObj.status = 'pending';
+    store.topupRequests.unshift(reqObj);
+    if (store.topupRequests.length > 200) store.topupRequests.length = 200;
+    persistStore();
     console.log('[TOPUP REQUEST]', reqObj);
-    // Notify any connected admin sockets right away
+    // Notify all Admin accounts via Inbox + live toast
+    for (const u of Object.values(store.users)) {
+      if (u && isAdminUser(u)) {
+        pushInbox(u, {
+          title: '💳 Đơn nạp Kim Cương mới',
+          body: `${reqObj.username} (ID ${reqObj.numericId}) yêu cầu ${reqObj.vnd.toLocaleString('vi-VN')}đ → +${reqObj.gems} 💎 [${reqObj.memo || 'Không ghi chú'}]`,
+          type: 'topup_admin'
+        });
+      }
+    }
     for (const [uid, sids] of userSockets.entries()) {
-      const u = users[uid];
+      const u = store.users[uid];
       if (u && isAdminUser(u)) {
         for (const sid of sids) {
-          io.to(sid).emit('toast', { type: 'info', text: `💎 Đơn nạp mới: ${reqObj.username} — ${reqObj.vnd.toLocaleString('vi-VN')}đ (${reqObj.gems} 💎) [${reqObj.memo}]` });
+          io.to(sid).emit('toast', { type: 'info', text: `💎 Đơn nạp mới: ${reqObj.username} — ${reqObj.vnd.toLocaleString('vi-VN')}đ (${reqObj.gems} 💎)` });
         }
       }
     }
@@ -1998,8 +2273,204 @@ io.on('connection', (socket) => {
       }
     }
   });
+  // === v59: RANDOM ROOM QUICK-MATCH ===
+  socket.on('room:join_random', () => {
+    const user = requireAuth();
+    if (!user) return;
+    // Find fullest open public waiting room
+    const candidates = [...rooms.values()]
+      .filter((r) => !r.isPrivate && !r.game && r.players.length < r.maxPlayers)
+      .sort((a, b) => b.players.length - a.players.length);
+    if (candidates.length > 0) {
+      const room = candidates[0];
+      removePlayerFromRoom(user.id, socket);
+      if (!room.players.some((p) => p.id === user.id)) {
+        room.players.push({ id: user.id, username: user.username, tag: user.tag, numericId: ensureNumericId(user), avatar: sanitizeAvatar(user.avatar), ready: true });
+      }
+      userRoom.set(user.id, room.code);
+      socket.join(`room:${room.code}`);
+      emitRoomState(room);
+      addSystemChat(room, `🎲 ${user.username} đã vào phòng ngẫu nhiên!`);
+      notifyFriendsPresence(user.id);
+      return socket.emit('toast', { type: 'success', text: `🎲 Đã ghép vào phòng "${room.name}" (${room.code})!` });
+    }
+    // No open room -> create a public 12-player room automatically
+    removePlayerFromRoom(user.id, socket);
+    const room = createRoom({ hostUser: user, name: `Phòng Ngẫu Nhiên #${randomCode(3)}`, maxPlayers: 12, isPrivate: false });
+    userRoom.set(user.id, room.code);
+    socket.join(`room:${room.code}`);
+    emitRoomState(room);
+    addSystemChat(room, `🎲 ${user.username} đã mở phòng ngẫu nhiên (${room.code}) — mọi người vào chung nhé!`);
+    notifyFriendsPresence(user.id);
+    socket.emit('toast', { type: 'success', text: `Chưa có phòng trống nên đã tạo phòng mới (${room.code})!` });
+  });
+
+  // === v59: IN-GAME INBOX ===
+  socket.on('inbox:get', () => {
+    const user = requireAuth();
+    if (!user) return;
+    const list = ensureInbox(user);
+    socket.emit('inbox:data', { items: list, unread: list.filter((x) => !x.read).length });
+  });
+
+  socket.on('inbox:read_all', () => {
+    const user = requireAuth();
+    if (!user) return;
+    ensureInbox(user).forEach((x) => { x.read = true; });
+    persistStore();
+    socket.emit('inbox:data', { items: ensureInbox(user), unread: 0 });
+  });
+
+  socket.on('inbox:delete', ({ id } = {}) => {
+    const user = requireAuth();
+    if (!user) return;
+    user.inbox = ensureInbox(user).filter((x) => x.id !== id);
+    persistStore();
+    socket.emit('inbox:data', { items: user.inbox, unread: user.inbox.filter((x) => !x.read).length });
+  });
+
+  // === v59: ADMIN TOP-UP QUEUE (LIST / APPROVE / REJECT) ===
+  socket.on('admin:topup:list', () => {
+    const user = requireAuth();
+    if (!user || !isAdminUser(user)) return socket.emit('toast', { type: 'error', text: 'Bạn không có quyền Admin.' });
+    const list = (Array.isArray(store.topupRequests) ? store.topupRequests : []).map((r) => {
+      const u = store.users[r.userId];
+      return Object.assign({}, r, {
+        handle: r.handle || (u && u.handle) || '',
+        numericId: r.numericId || (u ? ensureNumericId(u) : '---'),
+        email: r.email || (u && u.email) || '',
+        currentGems: u ? Number(ensureUserEconomy(u).gems || 0) : Number(r.currentGems || 0),
+        tag: u ? u.tag : ''
+      });
+    });
+    socket.emit('admin:topup:data', { requests: list });
+  });
+
+  socket.on('admin:topup:approve', ({ requestId } = {}) => {
+    const admin = requireAuth();
+    if (!admin || !isAdminUser(admin)) return socket.emit('toast', { type: 'error', text: 'Bạn không có quyền Admin.' });
+    const list = Array.isArray(store.topupRequests) ? store.topupRequests : [];
+    const reqObj = list.find((x) => x.id === requestId);
+    if (!reqObj) return socket.emit('toast', { type: 'error', text: 'Không tìm thấy đơn nạp.' });
+    if (reqObj.status !== 'pending') return socket.emit('toast', { type: 'warn', text: 'Đơn này đã xử lý trước đó rồi.' });
+    const target = store.users[reqObj.userId];
+    if (!target) return socket.emit('toast', { type: 'error', text: 'Không tìm thấy người chơi của đơn này.' });
+    const eco = ensureUserEconomy(target);
+    eco.gems = Number(eco.gems || 0) + Number(reqObj.gems || 0);
+    reqObj.status = 'approved';
+    reqObj.handledBy = admin.username;
+    reqObj.handledAt = Date.now();
+    pushInbox(target, {
+      title: '💎 Nạp Kim Cương thành công!',
+      body: `Admin đã duyệt đơn ${reqObj.vnd.toLocaleString('vi-VN')}đ và cộng +${reqObj.gems} 💎 vào tài khoản của bạn.`,
+      type: 'topup_ok'
+    });
+    const tsids = userSockets.get(target.id);
+    if (tsids) {
+      for (const sid of tsids) {
+        io.to(sid).emit('profile:state', buildProfile(target));
+        io.to(sid).emit('toast', { type: 'success', text: `💎 Bạn vừa nhận +${reqObj.gems} Kim Cương từ đơn nạp!` });
+      }
+    }
+    persistStore();
+    socket.emit('admin:topup:data', { requests: list });
+    socket.emit('toast', { type: 'success', text: `✅ Đã duyệt +${reqObj.gems} 💎 cho ${target.username}!` });
+  });
+
+  // === v61: GIFTCODE REDEEM & ADMIN CREATE ===
+  socket.on('giftcode:redeem', ({ code } = {}) => {
+    const user = requireAuth();
+    if (!user) return;
+    const raw = String(code || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+    if (raw.length < 3 || raw.length > 24) {
+      return socket.emit('toast', { type: 'error', text: 'Mã code không hợp lệ.' });
+    }
+    const list = ensureGiftcodes();
+    const gc = list.find((g) => String(g.code || '').toUpperCase() === raw);
+    if (!gc) {
+      return socket.emit('toast', { type: 'error', text: `Mã "${raw}" không tồn tại hoặc đã hết hạn!` });
+    }
+    if (!Array.isArray(user.redeemedCodes)) user.redeemedCodes = [];
+    if (user.redeemedCodes.includes(raw)) {
+      return socket.emit('toast', { type: 'warn', text: `Bạn đã nhập mã "${raw}" rồi!` });
+    }
+    if (gc.maxUses > 0 && Number(gc.usedCount || 0) >= Number(gc.maxUses)) {
+      return socket.emit('toast', { type: 'error', text: `Mã "${raw}" đã hết lượt sử dụng!` });
+    }
+    const eco = ensureUserEconomy(user);
+    const addCandy = Math.max(0, Number(gc.candy || 0));
+    const addGems = Math.max(0, Number(gc.gems || 0));
+    eco.candy = Number(eco.candy || 0) + addCandy;
+    eco.gems = Number(eco.gems || 0) + addGems;
+    user.redeemedCodes.push(raw);
+    gc.usedCount = Number(gc.usedCount || 0) + 1;
+    pushInbox(user, {
+      title: `🎁 Đổi code ${raw} thành công!`,
+      body: `Bạn đã nhận +${addCandy.toLocaleString('vi-VN')} 🪙 và +${addGems.toLocaleString('vi-VN')} 💎 (${gc.desc || 'Quà sự kiện'}).`,
+      type: 'giftcode'
+    });
+    persistStore();
+    socket.emit('profile:state', buildProfile(user));
+    socket.emit('giftcode:ok', { code: raw, candy: addCandy, gems: addGems, redeemedCodes: user.redeemedCodes });
+    socket.emit('toast', { type: 'success', text: `🎉 Nhập code ${raw} thành công! +${addCandy} 🪙 • +${addGems} 💎` });
+  });
+
+  socket.on('admin:giftcode:list', () => {
+    const user = requireAuth();
+    if (!user || !isAdminUser(user)) return;
+    socket.emit('admin:giftcode:data', { codes: ensureGiftcodes() });
+  });
+
+  socket.on('admin:giftcode:create', (payload = {}) => {
+    const admin = requireAuth();
+    if (!admin || !isAdminUser(admin)) return socket.emit('toast', { type: 'error', text: 'Bạn không có quyền Admin.' });
+    const code = String(payload.code || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+    const candy = Math.max(0, Math.min(1000000, Math.floor(Number(payload.candy) || 0)));
+    const gems = Math.max(0, Math.min(100000, Math.floor(Number(payload.gems) || 0)));
+    const maxUses = Math.max(0, Math.floor(Number(payload.maxUses) || 0));
+    const desc = sanitizeText(payload.desc || 'Code sự kiện Admin tặng', 80);
+    if (code.length < 3 || code.length > 20) return socket.emit('toast', { type: 'error', text: 'Mã code phải từ 3–20 ký tự chữ/số.' });
+    if (candy === 0 && gems === 0) return socket.emit('toast', { type: 'error', text: 'Phải có ít nhất Kẹo hoặc Kim Cương > 0.' });
+    const list = ensureGiftcodes();
+    if (list.some((g) => String(g.code || '').toUpperCase() === code)) {
+      return socket.emit('toast', { type: 'error', text: `Mã "${code}" đã tồn tại!` });
+    }
+    list.unshift({ code, candy, gems, maxUses, usedCount: 0, desc });
+    persistStore();
+    socket.emit('admin:giftcode:data', { codes: list });
+    socket.emit('toast', { type: 'success', text: `✅ Đã tạo code "${code}" (+${candy} 🪙, +${gems} 💎)!` });
+  });
+
+  socket.on('admin:topup:reject', ({ requestId, reason } = {}) => {
+    const admin = requireAuth();
+    if (!admin || !isAdminUser(admin)) return socket.emit('toast', { type: 'error', text: 'Bạn không có quyền Admin.' });
+    const list = Array.isArray(store.topupRequests) ? store.topupRequests : [];
+    const reqObj = list.find((x) => x.id === requestId);
+    if (!reqObj) return socket.emit('toast', { type: 'error', text: 'Không tìm thấy đơn nạp.' });
+    if (reqObj.status !== 'pending') return socket.emit('toast', { type: 'warn', text: 'Đơn này đã xử lý trước đó rồi.' });
+    reqObj.status = 'rejected';
+    reqObj.rejectReason = sanitizeText(reason || 'Chưa nhận được chuyển khoản', 120);
+    reqObj.handledBy = admin.username;
+    reqObj.handledAt = Date.now();
+    const target = store.users[reqObj.userId];
+    if (target) {
+      pushInbox(target, {
+        title: '❌ Đơn nạp Kim Cương bị từ chối',
+        body: `Đơn ${reqObj.vnd.toLocaleString('vi-VN')}đ (${reqObj.gems} 💎) bị từ chối. Lý do: ${reqObj.rejectReason}. Liên hệ Admin Zalo 0982772648 nếu cần hỗ trợ.`,
+        type: 'topup_fail'
+      });
+    }
+    persistStore();
+    socket.emit('admin:topup:data', { requests: list });
+    socket.emit('toast', { type: 'info', text: `Đã từ chối đơn nạp của ${reqObj.username}.` });
+  });
 });
 
-server.listen(PORT, () => {
-  console.log(`Wolvesville Online server listening on http://localhost:${PORT}`);
-});
+(async () => {
+  if (SUPABASE_URL && SUPABASE_KEY) {
+    await loadStoreFromSupabase();
+  }
+  server.listen(PORT, () => {
+    console.log(`Wolvesville Online server listening on http://localhost:${PORT} (DB: ${SUPABASE_URL ? 'Supabase' : 'local JSON'})`);
+  });
+})();
