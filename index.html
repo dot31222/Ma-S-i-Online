@@ -8125,7 +8125,10 @@
           state.token = '';
           const err = document.getElementById('auth-error');
           if (err) {
-            err.textContent = 'Phiên đăng nhập cũ đã hết hạn (máy chủ vừa khởi động lại). Hãy đăng nhập hoặc đăng ký lại nhé!';
+            err.textContent = 'Phiên cũ đã hết hạn. Bạn đăng nhập hoặc tạo tài khoản mới để vào game nhé!';
+            err.style.background = 'rgba(245,158,11,0.16)';
+            err.style.borderColor = 'rgba(245,158,11,0.45)';
+            err.style.color = '#fde68a';
             err.classList.add('visible');
           }
           showScreen('screen-auth');
@@ -8967,7 +8970,8 @@
           <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px;">
             <button type="button" class="wv3-save-btn" id="prof-go-wardrobe">👕 Tủ Đồ</button>
             <button type="button" class="wv3-btn-green" id="prof-go-vip">💎 Cửa Hàng VIP</button>
-          </div>`;
+          </div>
+          <button type="button" id="btn-install-app-v54" onclick="window.installMaSoiAppV54()" style="margin-top:8px;width:100%;padding:10px;border-radius:12px;border:1px solid rgba(56,189,248,0.45);background:rgba(14,165,233,0.16);color:#bae6fd;font-weight:800;font-size:12.5px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px;">📲 Cài Ma Sói thành App</button>`;
         const _nBtn = document.getElementById('prof-nick-save');
         if (_nBtn) _nBtn.onclick = () => {
           const inp = document.getElementById('prof-nick-input');
@@ -9719,24 +9723,36 @@
             renderShopV39(container);
             return;
           }
-          // Try deducting from real economy balance if available
+          // Deduct from real economy balance (fix: getMyEconomy instead of getEconomy!)
           try {
-            if (typeof getEconomy === 'function') {
-              const eco = getEconomy();
-              const isGem = s.priceType === 'gem';
-              const bal = isGem ? Number(eco.gems || 0) : Number(eco.candy || 0);
-              if (bal < s.price) {
-                if (typeof showToast === 'function') showToast(`Không đủ ${isGem ? '💎 Kim Cương' : '🍬 Kẹo'}! Cần ${s.price}, đang có ${bal}.`);
-                return;
+            const eco = (typeof getMyEconomy === 'function') ? getMyEconomy() : { candy: 0, gems: 0 };
+            const isGem = (s.priceType === 'gem' || s.priceType === 'gems');
+            const bal = isGem ? Number(eco.gems || 0) : Number(eco.candy || 0);
+            if (bal < s.price) {
+              if (typeof window.openInsufficientFundsV54 === 'function') {
+                window.openInsufficientFundsV54({
+                  itemName: s.name,
+                  currency: isGem ? 'gems' : 'candy',
+                  need: Number(s.price),
+                  have: bal
+                });
+              } else if (typeof toast === 'function') {
+                toast(`Không đủ ${isGem ? 'Kim Cương' : 'Kẹo'}! Cần ${s.price}, đang có ${bal}.`, 'error');
               }
-              if (isGem) eco.gems = bal - s.price; else eco.candy = bal - s.price;
-              owned.add(sid);
-              saveSet('mso_owned_skins_v39', owned);
-              if (typeof saveEconomy === 'function') saveEconomy();
-              if (typeof window.equipSkinV37 === 'function') window.equipSkinV37(sid);
-              if (typeof showToast === 'function') showToast(`🎉 Đã mua & thêm vào Tủ Đồ: ${s.name}`);
-              renderShopV39(container);
+              return;
             }
+            if (isGem) eco.gems = bal - s.price; else eco.candy = bal - s.price;
+            owned.add(sid);
+            saveSet('mso_owned_skins_v39', owned);
+            if (typeof state === 'object' && state.profile && state.profile.economy) {
+              state.profile.economy.gems = eco.gems;
+              state.profile.economy.candy = eco.candy;
+            }
+            if (typeof updateCurrencyHeader === 'function') updateCurrencyHeader();
+            if (typeof updateWv3Header === 'function') updateWv3Header();
+            if (typeof window.equipSkinV37 === 'function') window.equipSkinV37(sid);
+            if (typeof toast === 'function') toast(`🎉 Đã mua & thêm vào Tủ Đồ: ${s.name}`, 'success');
+            renderShopV39(container);
           } catch (e) { console.warn(e); }
         });
       });
@@ -10996,6 +11012,92 @@
     obs51.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
     setInterval(syncAdminBtnV51, 1200);
     setTimeout(syncAdminBtnV51, 400);
+  })();
+  </script>
+
+
+  <!-- v54: INSUFFICIENT FUNDS MODAL (REDIRECT TO TOP-UP / FUN HUB) -->
+  <div id="modal-insufficient-v54" style="position:fixed;inset:0;z-index:9850;display:none;align-items:center;justify-content:center;padding:16px;background:rgba(4,7,18,0.78);backdrop-filter:blur(8px);">
+    <div style="width:100%;max-width:360px;border-radius:20px;padding:20px;background:linear-gradient(160deg,#1e1b4b,#0f172a);border:1px solid rgba(251,191,36,0.5);box-shadow:0 20px 60px rgba(0,0,0,0.65);text-align:center;color:#f8fafc;">
+      <div style="font-size:38px;line-height:1;">💸</div>
+      <div id="insuff-title-v54" style="font-size:17px;font-weight:900;color:#fde047;margin-top:8px;">Không đủ Kim Cương!</div>
+      <div id="insuff-desc-v54" style="font-size:13px;color:#cbd5e1;margin:8px 0 16px;line-height:1.45;"></div>
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        <button type="button" id="insuff-btn-topup-v54" style="width:100%;padding:11px;border-radius:12px;border:none;background:linear-gradient(90deg,#06b6d4,#3b82f6,#8b5cf6);color:#fff;font-weight:900;font-size:13.5px;cursor:pointer;box-shadow:0 6px 20px rgba(59,130,246,0.45);">💎 NẠP KIM CƯƠNG NGAY</button>
+        <button type="button" id="insuff-btn-fun-v54" style="width:100%;padding:10px;border-radius:12px;border:1px solid rgba(251,191,36,0.4);background:rgba(245,158,11,0.16);color:#fde68a;font-weight:800;font-size:12.5px;cursor:pointer;">🎮 Kiếm Kẹo miễn phí (Vòng quay / Nhiệm vụ)</button>
+        <button type="button" id="insuff-btn-close-v54" style="width:100%;padding:9px;border-radius:12px;border:1px solid rgba(148,163,184,0.3);background:transparent;color:#94a3b8;font-weight:700;font-size:12.5px;cursor:pointer;">Đóng</button>
+      </div>
+    </div>
+  </div>
+  <script>
+  (function() {
+    const modal = document.getElementById('modal-insufficient-v54');
+    const titleEl = document.getElementById('insuff-title-v54');
+    const descEl = document.getElementById('insuff-desc-v54');
+    const btnTopup = document.getElementById('insuff-btn-topup-v54');
+    const btnFun = document.getElementById('insuff-btn-fun-v54');
+    const btnClose = document.getElementById('insuff-btn-close-v54');
+
+    function closeInsuff() { if (modal) modal.style.display = 'none'; }
+    if (btnClose) btnClose.onclick = closeInsuff;
+    if (modal) modal.addEventListener('click', (e) => { if (e.target === modal) closeInsuff(); });
+    if (btnTopup) btnTopup.onclick = () => {
+      closeInsuff();
+      if (typeof window.openTopupModal === 'function') window.openTopupModal();
+      else {
+        const tm = document.getElementById('modal-topup-v49');
+        if (tm) tm.classList.add('show');
+      }
+    };
+    if (btnFun) btnFun.onclick = () => {
+      closeInsuff();
+      const fm = document.getElementById('modal-fun-hub-v43');
+      if (fm) fm.classList.add('open', 'show');
+      const fb = document.getElementById('btn-open-fun-hub-v43');
+      if (!fm && fb) fb.click();
+    };
+
+    window.openInsufficientFundsV54 = function({ itemName = 'vật phẩm này', currency = 'gems', need = 0, have = 0 } = {}) {
+      const isGem = currency === 'gems';
+      const missing = Math.max(0, Number(need) - Number(have));
+      const ico = isGem ? '💎' : '🪙';
+      const lbl = isGem ? 'Kim Cương' : 'Kẹo / Xu';
+      if (titleEl) titleEl.textContent = `Không đủ ${lbl}!`;
+      if (descEl) descEl.innerHTML = `Để mua <b style="color:#fde047;">${itemName}</b> cần <b>${Number(need).toLocaleString('vi-VN')} ${ico}</b>.<br>Bạn đang có <b>${Number(have).toLocaleString('vi-VN')} ${ico}</b> (thiếu <b style="color:#f87171;">${missing.toLocaleString('vi-VN')} ${ico}</b>).`;
+      if (btnFun) btnFun.style.display = isGem ? 'none' : 'block';
+      if (modal) modal.style.display = 'flex';
+    };
+
+    // Intercept server toast messages about insufficient funds so VIP Store buys also pop up the modal!
+    setInterval(() => {
+      const err = document.getElementById('auth-error');
+      const u = document.getElementById('input-username');
+      if (u && !u._v54Bound) {
+        u._v54Bound = true;
+        u.addEventListener('input', () => {
+          if (err && err.textContent.includes('Phiên cũ đã hết hạn')) err.classList.remove('visible');
+        });
+      }
+    }, 800);
+
+    // PWA Install App prompt (Android Chrome / Desktop)
+    let _deferredPrompt = null;
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      _deferredPrompt = e;
+      const b = document.getElementById('btn-install-app-v54');
+      if (b) b.style.display = 'inline-flex';
+    });
+    window.installMaSoiAppV54 = async function() {
+      if (_deferredPrompt) {
+        _deferredPrompt.prompt();
+        const { outcome } = await _deferredPrompt.userChoice;
+        _deferredPrompt = null;
+        if (outcome === 'accepted' && typeof toast === 'function') toast('🎉 Đang cài Ma Sói Online vào màn hình chính!', 'success');
+      } else {
+        alert('Cách cài Ma Sói thành App:\n\n• Trên Android (Chrome): bấm menu ⋮ góc trên phải → chọn "Cài đặt ứng dụng" / "Thêm vào màn hình chính".\n• Trên iPhone (Safari): bấm nút Chia sẻ ⬆ → chọn "Thêm vào MH chính".');
+      }
+    };
   })();
   </script>
 
